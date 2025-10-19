@@ -9,27 +9,19 @@
 #include <atomic>
 #include <chrono>
 #include <string>
-#include <cmath>
 #include <vector>
 #include <mutex>
 #include <dwmapi.h>
 #include <gdiplus.h>
+#include <Shobjidl.h>
+#include <codecapi.h>
+#include <mftransform.h>
+#include <mfobjects.h>
+#include <initguid.h>
+#include <comdef.h>
 
-// Windows.Graphics.Captureに必要なヘッダー
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Graphics.Capture.h>
-#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
-#include <winrt/Windows.UI.Composition.h>
-#include <windows.graphics.directx.direct3d11.h>
-#include <windows.graphics.directx.direct3d11.interop.h>
-#include <roapi.h>
-#include <winrt/Windows.System.h>
-#include <winrt/Windows.UI.h>
-#include <winrt/Windows.Graphics.h>
-#include <windows.graphics.capture.h>
-
-#include <d3d11_1.h>
-#include <d3d11_4.h>
+#include <wrl/client.h>
+using Microsoft::WRL::ComPtr;
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -39,53 +31,65 @@
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "Msimg32.lib")
-#pragma comment(lib, "WindowsApp.lib")
 
 using namespace Gdiplus;
-using namespace winrt;
-using namespace winrt::Windows::Foundation;
-using namespace winrt::Windows::Graphics::Capture;
-using namespace winrt::Windows::Graphics::DirectX;
-using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
-using namespace winrt::Windows::System;
 
-// グローバル変数
-HWND g_hWnd;
+// -------------------- グローバル変数 --------------------
+HWND g_hWnd = nullptr;
 std::atomic<bool> g_recording = false;
 std::atomic<bool> g_captureMouse = true;
 std::atomic<bool> g_captureClicks = true;
-ULONG_PTR g_gdiplusToken;
-
-std::atomic<bool> lastLeftDown = false;
-std::atomic<bool> lastRightDown = false;
-std::atomic<bool> lastMiddleDown = false;
-
+ULONG_PTR g_gdiplusToken = 0;
 std::thread g_captureThread;
 
-// Windows.Graphics.Capture関連
-std::atomic<bool> g_frameAvailable = false;
-winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface g_frameSurface = nullptr;
-std::mutex g_frameMutex;
-GraphicsCaptureItem g_captureItem = nullptr;
-GraphicsCaptureSession g_session = nullptr;
-winrt::event_token g_frameArrivedToken;
-Direct3D11CaptureFramePool g_framePool = nullptr;
+HDC g_hdcMem = nullptr;
+HBITMAP g_hDib = nullptr;
+void* g_pDibBits = nullptr;
+int g_dibWidth = 0, g_dibHeight = 0;
+// 元の g_dibMutex は削除し、GetDibMutex 関数を使用します
 
-// 関数宣言
+HWND hButtonStart = nullptr, hButtonStop = nullptr, hCheckboxMouse = nullptr, hCheckboxClicks = nullptr;
+
+// カスタムメッセージIDを定義
+#define WM_RECORDING_FINISHED (WM_USER + 1)
+
+// クリック効果 --------------------
+struct ClickEffect { POINT pos; DWORD startTick; };
+std::vector<ClickEffect> g_clicks;
+std::mutex g_clicksMutex;
+
+// マウスフック --------------------
+HHOOK g_hMouseHook = nullptr;
+
+// -------------------- 関数宣言 --------------------
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 void CaptureThread();
-IDirect3DDevice CreateDirect3DDevice();
-winrt::com_ptr<ID3D11Texture2D> GetCopyOfSurface(IDirect3DDevice const& device, winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface const& surface, int width, int height);
-void OnFrameArrived(Direct3D11CaptureFramePool const& sender, winrt::Windows::Foundation::IInspectable const& args);
+void EnsureDibBuffer(int width, int height);
+void CleanupDibBuffer();
 
-// WinMain
+// DIB Mutex用のヘルパー関数 (静的ローカル初期化で安全性を確保)
+// std::recursive_mutex: CleanupDibBuffer() が EnsureDibBuffer() から呼ばれるため
+std::recursive_mutex& GetDibMutex()
+{
+    static std::recursive_mutex mtx;
+    return mtx;
+}
+
+// マウスフック関連
+LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam);
+
+// -------------------- WinMain --------------------
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow)
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    MFStartup(MF_VERSION);
-    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    HRESULT hr = MFStartup(MF_VERSION);
+    if (FAILED(hr)) {
+        MessageBox(nullptr, L"MFStartup failed", L"Error", MB_ICONERROR);
+        return -1;
+    }
 
+    // GDI+
     GdiplusStartupInput gdiplusStartupInput;
     GdiplusStartup(&g_gdiplusToken, &gdiplusStartupInput, NULL);
 
@@ -100,12 +104,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow)
     g_hWnd = CreateWindowEx(
         0,
         CLASS_NAME,
-        L"Win32 Screen Recorder (H.264 MP4)",
-        WS_OVERLAPPEDWINDOW ^ WS_THICKFRAME ^ WS_MAXIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 400, 200,
+        L"Win32 Screen Recorder (No WinRT)",
+        WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX),
+        CW_USEDEFAULT, CW_USEDEFAULT, 480, 240,
         nullptr, nullptr, hInst, nullptr);
 
     ShowWindow(g_hWnd, nCmdShow);
+
+    // マウスフックを設定
+    g_hMouseHook = SetWindowsHookEx(WH_MOUSE_LL, MouseProc, hInst, 0);
+    if (!g_hMouseHook) {
+        MessageBox(g_hWnd, L"SetWindowsHookEx failed", L"Error", MB_ICONERROR);
+    }
 
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0))
@@ -114,19 +124,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow)
         DispatchMessage(&msg);
     }
 
-    if (g_captureThread.joinable()) {
-        g_captureThread.join();
+    // フック解除
+    if (g_hMouseHook) {
+        UnhookWindowsHookEx(g_hMouseHook);
     }
 
+    // 録画中の場合は停止を待つ
+    if (g_captureThread.joinable()) {
+        g_recording = false;
+        if (g_captureThread.joinable()) {
+            g_captureThread.join();
+        }
+    }
+
+    CleanupDibBuffer();
     GdiplusShutdown(g_gdiplusToken);
     MFShutdown();
-    CoUninitialize();
     return 0;
 }
 
-// GUI部品
-HWND hButtonStart, hButtonStop, hCheckboxMouse, hCheckboxClicks;
-
+// -------------------- GUI --------------------
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg)
@@ -151,44 +168,63 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             EnableWindow(hButtonStart, FALSE);
             EnableWindow(hButtonStop, TRUE);
+            EnableWindow(hCheckboxMouse, FALSE);
+            EnableWindow(hCheckboxClicks, FALSE);
             g_captureMouse = (SendMessage(hCheckboxMouse, BM_GETCHECK, 0, 0) == BST_CHECKED);
             g_captureClicks = (SendMessage(hCheckboxClicks, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-            // Pickerの呼び出しをUIスレッドで実行
-            GraphicsCapturePicker picker;
-            g_captureItem = picker.PickSingleItemAsync().get();
-
-            if (!g_captureItem) {
-                // ユーザーがキャンセルした場合
-                EnableWindow(hButtonStart, TRUE);
-                EnableWindow(hButtonStop, FALSE);
+            // 前回の録画スレッドが残っていた場合に備えてjoin
+            if (g_captureThread.joinable()) {
                 g_recording = false;
-                break;
+                g_captureThread.join();
             }
 
+            // 新しい録画開始
             g_recording = true;
-            lastLeftDown = false;
-            lastRightDown = false;
-            lastMiddleDown = false;
-
             g_captureThread = std::thread(CaptureThread);
         }
         else if (LOWORD(wParam) == 2) // 停止
         {
+            // 録画停止フラグを設定
             g_recording = false;
-            if (g_captureThread.joinable())
-            {
-                g_captureThread.join();
-            }
-            EnableWindow(hButtonStart, TRUE);
+
+            // UI操作の無効化（スレッド終了はカスタムメッセージで処理するため、ここではjoinしない）
             EnableWindow(hButtonStop, FALSE);
+            // 停止ボタンを無効化し、ユーザーが二重に押せないようにする
+        }
+        break;
+
+        // 【修正】カスタムメッセージを処理
+    case WM_RECORDING_FINISHED:
+        // CaptureThreadが終了通知を送ってきた
+        if (g_captureThread.joinable()) {
+            g_captureThread.join(); // スレッド終了を待つ
+        }
+
+        // UIを復元
+        EnableWindow(hButtonStart, TRUE);
+        EnableWindow(hCheckboxMouse, TRUE);
+        EnableWindow(hCheckboxClicks, TRUE);
+
+        // 結果メッセージを表示
+        if (wParam == S_OK) {
+            MessageBox(hwnd, L"録画完了: capture.mp4", L"Complete", MB_OK);
+        }
+        else {
+            MessageBox(hwnd, L"録画中にエラーが発生しました。", L"Error", MB_ICONERROR);
+        }
+
+        // g_clicksのクリア
+        {
+            std::lock_guard<std::mutex> lock(g_clicksMutex);
+            g_clicks.clear();
         }
         break;
 
     case WM_DESTROY:
+        // 録画停止フラグを設定し、スレッド終了を待つ
         g_recording = false;
-        if (g_captureThread.joinable())
-        {
+        if (g_captureThread.joinable()) {
             g_captureThread.join();
         }
         PostQuitMessage(0);
@@ -197,338 +233,378 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
-int GetCursorSizeMultiplier()
+// -------------------- DIBバッファ管理 --------------------
+void EnsureDibBuffer(int width, int height)
 {
-    HKEY hKey;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Accessibility",
-        0, KEY_READ, &hKey) != ERROR_SUCCESS)
-        return 1;
-
-    DWORD size = 1;
-    DWORD dataSize = sizeof(DWORD);
-    if (RegQueryValueExW(hKey, L"CursorSize", nullptr, nullptr, (LPBYTE)&size, &dataSize) != ERROR_SUCCESS)
-        size = 1;
-
-    RegCloseKey(hKey);
-    return static_cast<int>(size);
-}
-
-struct Ripple
-{
-    POINT center;
-    std::chrono::steady_clock::time_point startTime;
-    enum MouseButton { LEFT, RIGHT, MIDDLE } button;
-};
-
-// Create a D3D device for interop
-IDirect3DDevice CreateDirect3DDevice()
-{
-    winrt::com_ptr<ID3D11Device> d3d11Device;
-    winrt::check_hresult(D3D11CreateDevice(
-        nullptr,
-        D3D_DRIVER_TYPE_HARDWARE,
-        nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        nullptr,
-        0,
-        D3D11_SDK_VERSION,
-        d3d11Device.put(),
-        nullptr,
-        nullptr));
-
-    winrt::com_ptr<IDXGIDevice> dxgiDevice;
-    d3d11Device.as(dxgiDevice);
-
-    IDirect3DDevice ret = nullptr;
-    winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.get(), reinterpret_cast<::IInspectable**>(winrt::put_abi(ret))));
-    return ret;
-}
-
-winrt::com_ptr<ID3D11Texture2D> GetCopyOfSurface(IDirect3DDevice const& device, winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface const& surface, int width, int height)
-{
-    winrt::com_ptr<ID3D11Device> d3d11Device;
-    device.as(d3d11Device);
-
-    winrt::com_ptr<ID3D11DeviceContext> d3d11Context;
-    d3d11Device->GetImmediateContext(d3d11Context.put());
-
-    winrt::com_ptr<ID3D11Texture2D> originalTexture;
-    surface.as(originalTexture);
-
-    D3D11_TEXTURE2D_DESC descCopy;
-    originalTexture->GetDesc(&descCopy);
-    descCopy.Usage = D3D11_USAGE_STAGING;
-    descCopy.BindFlags = 0;
-    descCopy.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    descCopy.MiscFlags = 0;
-
-    winrt::com_ptr<ID3D11Texture2D> texCopy;
-    winrt::check_hresult(d3d11Device->CreateTexture2D(&descCopy, nullptr, texCopy.put()));
-    d3d11Context->CopyResource(texCopy.get(), originalTexture.get());
-
-    return texCopy;
-}
-
-// Callback for frame arrival
-void OnFrameArrived(Direct3D11CaptureFramePool const& sender, winrt::Windows::Foundation::IInspectable const& args)
-{
-    if (!g_recording) {
+    // EnsureDibBufferの中でCleanupDibBufferが呼ばれるため、recursive_mutexを使用
+    std::lock_guard<std::recursive_mutex> lock(GetDibMutex());
+    if (g_hdcMem && g_hDib && g_dibWidth == width && g_dibHeight == height)
         return;
-    }
 
-    std::lock_guard<std::mutex> lock(g_frameMutex);
-    g_frameAvailable = true;
+    CleanupDibBuffer(); // CleanupDibBuffer はここで再帰的にロックを取得する
+
+    HDC hdc = GetDC(nullptr);
+    g_hdcMem = CreateCompatibleDC(hdc);
+    ReleaseDC(nullptr, hdc);
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    // Bottom-Up DIBとして作成する
+    bmi.bmiHeader.biHeight = height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    g_hDib = CreateDIBSection(g_hdcMem, &bmi, DIB_RGB_COLORS, &g_pDibBits, nullptr, 0);
+    SelectObject(g_hdcMem, g_hDib);
+
+    g_dibWidth = width;
+    g_dibHeight = height;
 }
 
-// キャプチャースレッド
+void CleanupDibBuffer()
+{
+    // EnsureDibBuffer から呼ばれるため、recursive_mutexを使用
+    std::lock_guard<std::recursive_mutex> lock(GetDibMutex());
+    if (g_hdcMem) { DeleteDC(g_hdcMem); g_hdcMem = nullptr; }
+    if (g_hDib) { DeleteObject(g_hDib); g_hDib = nullptr; }
+    g_pDibBits = nullptr;
+    g_dibWidth = g_dibHeight = 0;
+}
+
+// -------------------- カーソル描画 --------------------
+void DrawMouseCursor(HDC hdc)
+{
+    CURSORINFO ci = { sizeof(ci) };
+    if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING))
+    {
+        ICONINFOEX ii = { sizeof(ii) };
+        if (GetIconInfoEx(ci.hCursor, &ii))
+        {
+            int x = ci.ptScreenPos.x - ii.xHotspot;
+            // 【修正】y座標のホットスポットを使用
+            int y = ci.ptScreenPos.y - ii.yHotspot;
+            // DrawIconExの第4, 5引数に0を指定すると、カーソルの実際のサイズが使われます
+            DrawIconEx(hdc, x, y, ci.hCursor, 0, 0, 0, NULL, DI_NORMAL);
+            // HICON/HCURSORから取得したビットマップは、自分で解放する必要があります
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        }
+    }
+}
+
+// -------------------- クリック効果 --------------------
+void DrawClickEffects(HDC hdc)
+{
+    std::lock_guard<std::mutex> lock(g_clicksMutex);
+    DWORD now = GetTickCount();
+
+    // GDI+ Graphics オブジェクトを作成
+    Graphics graphics(hdc);
+
+    auto it = g_clicks.begin();
+    while (it != g_clicks.end())
+    {
+        DWORD elapsed = now - it->startTick;
+        if (elapsed > 500) { // 0.5秒で消える
+            it = g_clicks.erase(it);
+            continue;
+        }
+
+        // 0.5秒(500ms)の経過時間に対する割合 (0.0 から 1.0)
+        float elapsed_ratio = (float)elapsed / 500.0f;
+
+        // 1. 半径の計算: 10から35に拡大
+        int radius = 10 + (int)(elapsed_ratio * 25.0f);
+
+        // 2. 透明度 (アルファ値) の計算: 255 (不透明) から 0 (透明) に減少
+        // 255 * (1 - elapsed_ratio)
+        BYTE alpha = (BYTE)max(0, 255 - (int)(elapsed_ratio * 255.0f));
+
+        // 3. GDI+ の Pen を作成し、アルファ値を適用
+        Color color(alpha, 255, 0, 0); // ARGB (赤)
+        Pen pen(color, 2.0f); // 2ピクセルの太さ
+
+        // 4. 円を描画
+        graphics.DrawEllipse(&pen,
+            it->pos.x - radius,
+            it->pos.y - radius,
+            radius * 2,
+            radius * 2);
+
+        ++it;
+    }
+    // GDI+ Graphics オブジェクトはスコープを抜けると自動的に破棄され、GDI+の状態がクリアされる
+}
+
+// -------------------- マウスフック --------------------
+LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode == HC_ACTION)
+    {
+        if (g_recording && g_captureClicks)
+        {
+            // 左クリックまたは右クリックが押されたとき
+            if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN)
+            {
+                MSLLHOOKSTRUCT* pMhs = (MSLLHOOKSTRUCT*)lParam;
+
+                // クリック位置と開始時刻を記録
+                std::lock_guard<std::mutex> lock(g_clicksMutex);
+                g_clicks.push_back({ pMhs->pt, GetTickCount() });
+            }
+        }
+    }
+    return CallNextHookEx(g_hMouseHook, nCode, wParam, lParam);
+}
+
+// -------------------- CaptureThread --------------------
 void CaptureThread()
 {
-    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    HRESULT hr;
+    HRESULT result_hr = S_OK; // 最終的な成否を格納
 
-    auto d3dDevice = CreateDirect3DDevice();
+    // --- C2362エラー回避のため、初期化を伴う変数の宣言を関数の先頭に移動 ---
+    // COMスマートポインタ
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGIOutputDuplication> duplication;
+    ComPtr<IMFSinkWriter> pWriter;
+    ComPtr<IMFAttributes> pAttr;
+    ComPtr<IMFMediaType> pMediaTypeOut;
+    ComPtr<IMFMediaType> pMediaTypeIn;
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIOutput> output;
+    ComPtr<IDXGIOutput1> output1;
 
-    if (!g_captureItem) {
-        g_recording = false;
-        PostMessage(g_hWnd, WM_COMMAND, 2, 0);
-        return;
-    }
-
-    g_framePool = Direct3D11CaptureFramePool::Create(
-        d3dDevice,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        1,
-        g_captureItem.Size()
-    );
-
-    g_session = g_framePool.CreateCaptureSession(g_captureItem);
-    if (g_captureMouse) {
-        g_session.IsCursorCaptureEnabled(true);
-    }
-    g_frameArrivedToken = g_framePool.FrameArrived(OnFrameArrived);
-    g_session.StartCapture();
-
-    int width = g_captureItem.Size().Width;
-    int height = g_captureItem.Size().Height;
-
-    winrt::com_ptr<IMFSinkWriter> writer;
+    // その他の変数
+    int width = 0;
+    int height = 0;
     DWORD streamIndex = 0;
-    {
-        winrt::com_ptr<IMFMediaType> outType;
-        winrt::com_ptr<IMFMediaType> inType;
+    LONGLONG rtStart = 0;
+    const LONGLONG rtDuration = 10 * 1000 * 1000 / 30; // 30fps
 
-        winrt::check_hresult(MFCreateSinkWriterFromURL(L"output.mp4", nullptr, nullptr, writer.put()));
+    // 【追加】高精度タイマー用の変数
+    LARGE_INTEGER start_time = { 0 };
+    LARGE_INTEGER frequency = { 0 };
+    // -----------------------------------------------------------------------
 
-        winrt::check_hresult(MFCreateMediaType(outType.put()));
-        winrt::check_hresult(outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
-        winrt::check_hresult(outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264));
-        winrt::check_hresult(outType->SetUINT32(MF_MT_AVG_BITRATE, 8000000));
-        winrt::check_hresult(outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
-        winrt::check_hresult(MFSetAttributeSize(outType.get(), MF_MT_FRAME_SIZE, width, height));
-        winrt::check_hresult(MFSetAttributeRatio(outType.get(), MF_MT_FRAME_RATE, 30, 1));
-        winrt::check_hresult(MFSetAttributeRatio(outType.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
-        winrt::check_hresult(writer->AddStream(outType.get(), &streamIndex));
 
-        winrt::check_hresult(MFCreateMediaType(inType.put()));
-        winrt::check_hresult(inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
-        winrt::check_hresult(inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32));
-        winrt::check_hresult(MFSetAttributeSize(inType.get(), MF_MT_FRAME_SIZE, width, height));
-        winrt::check_hresult(inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
-        winrt::check_hresult(MFSetAttributeRatio(inType.get(), MF_MT_FRAME_RATE, 30, 1));
-        winrt::check_hresult(MFSetAttributeRatio(inType.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
-        winrt::check_hresult(writer->SetInputMediaType(streamIndex, inType.get(), nullptr));
-
-        winrt::check_hresult(writer->BeginWriting());
+    // COM初期化 (スレッドごとに必要)
+    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr)) {
+        MessageBox(g_hWnd, L"CoInitializeEx failed", L"Error", MB_ICONERROR);
+        result_hr = hr;
+        goto cleanup;
     }
 
-    const UINT64 fallbackFrameDuration = 10'000'000 / 30;
-    auto t0 = std::chrono::steady_clock::now();
-    UINT64 lastSampleTime = 0;
+    // DXGIデバイス作成
+    hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        nullptr, 0, D3D11_SDK_VERSION,
+        &device, nullptr, &context);
+    if (FAILED(hr)) {
+        MessageBox(g_hWnd, L"D3D11CreateDevice failed", L"Error", MB_ICONERROR);
+        result_hr = hr;
+        goto cleanup;
+    }
 
-    std::vector<Ripple> ripples;
-    const float RIPPLE_DURATION = 0.5f;
-    const int RIPPLE_MAX_RADIUS = 50;
+    // DXGIアダプタと出力取得
+    device.As(&dxgiDevice);
+    dxgiDevice->GetAdapter(&adapter);
 
-    typedef HRESULT(WINAPI* GetDpiForMonitor_t)(HMONITOR, int, UINT*, UINT*);
-    static GetDpiForMonitor_t pGetDpiForMonitor =
-        (GetDpiForMonitor_t)GetProcAddress(
-            LoadLibraryW(L"Shcore.dll"), "GetDpiForMonitor");
+    if (FAILED(adapter->EnumOutputs(0, &output))) { result_hr = E_FAIL; goto cleanup; }
+    if (FAILED(output.As(&output1))) { result_hr = E_FAIL; goto cleanup; }
+
+    // デスクトップキャプチャ初期化
+    hr = output1->DuplicateOutput(device.Get(), &duplication);
+    if (FAILED(hr)) {
+        MessageBox(g_hWnd, L"DuplicateOutput failed", L"Error", MB_ICONERROR);
+        result_hr = hr;
+        goto cleanup;
+    }
+
+    DXGI_OUTDUPL_DESC duplDesc;
+    duplication->GetDesc(&duplDesc);
+
+    width = duplDesc.ModeDesc.Width;
+    height = duplDesc.ModeDesc.Height;
+
+    EnsureDibBuffer(width, height);
+
+    // Sink Writer 準備
+    hr = MFCreateAttributes(&pAttr, 1);
+    if (FAILED(hr)) { result_hr = hr; goto cleanup; }
+    pAttr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+
+    hr = MFCreateSinkWriterFromURL(L"capture.mp4", nullptr, pAttr.Get(), &pWriter);
+    if (FAILED(hr)) {
+        MessageBox(g_hWnd, L"MFCreateSinkWriterFromURL failed", L"Error", MB_ICONERROR);
+        result_hr = hr;
+        goto cleanup;
+    }
+
+    // 出力メディアタイプ (H.264)
+    MFCreateMediaType(&pMediaTypeOut);
+    pMediaTypeOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    pMediaTypeOut->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    pMediaTypeOut->SetUINT32(MF_MT_AVG_BITRATE, 8000000);
+    pMediaTypeOut->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    MFSetAttributeSize(pMediaTypeOut.Get(), MF_MT_FRAME_SIZE, width, height);
+    MFSetAttributeRatio(pMediaTypeOut.Get(), MF_MT_FRAME_RATE, 30, 1);
+    MFSetAttributeRatio(pMediaTypeOut.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+    pWriter->AddStream(pMediaTypeOut.Get(), &streamIndex);
+
+    // 入力メディアタイプ (RGB32)
+    MFCreateMediaType(&pMediaTypeIn);
+    pMediaTypeIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    pMediaTypeIn->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    MFSetAttributeSize(pMediaTypeIn.Get(), MF_MT_FRAME_SIZE, width, height);
+    MFSetAttributeRatio(pMediaTypeIn.Get(), MF_MT_FRAME_RATE, 30, 1);
+    MFSetAttributeRatio(pMediaTypeIn.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    pWriter->SetInputMediaType(streamIndex, pMediaTypeIn.Get(), nullptr);
+
+    hr = pWriter->BeginWriting();
+    if (FAILED(hr)) { result_hr = hr; goto cleanup; }
+
+    // 【追加】高精度タイマーの初期化
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start_time);
 
     while (g_recording)
     {
-        if (g_frameAvailable) {
-            std::lock_guard<std::mutex> lock(g_frameMutex);
-            auto frame = g_framePool.TryGetNextFrame();
-            if (frame) {
-                g_frameSurface = frame.Surface();
-                g_frameAvailable = false;
+        // フレーム取得 (タイムアウトを短くし、スレッド停止を迅速化)
+        DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
+        ComPtr<IDXGIResource> desktopResource;
+
+        // タイムアウトを100msに短縮
+        hr = duplication->AcquireNextFrame(100, &frameInfo, &desktopResource);
+
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            // タイムアウトの場合はg_recordingをチェックして続行/終了
+            if (!g_recording) break;
+            continue;
+        }
+        if (FAILED(hr))
+        {
+            // その他のエラー (DXGI_ERROR_ACCESS_LOSTなど)
+            if (hr != DXGI_ERROR_INVALID_CALL) {
+                MessageBox(g_hWnd, L"AcquireNextFrame failed with fatal error", L"Error", MB_ICONERROR);
+                // 致命的なエラーとしてループを抜ける
+                result_hr = hr;
+                break;
             }
         }
 
-        if (g_frameSurface) {
-            auto now = std::chrono::steady_clock::now();
-            auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - t0).count();
-            UINT64 sampleTime = static_cast<UINT64>(elapsed_ns / 100);
+        // g_recordingがfalseになった場合はすぐにループを抜ける
+        if (!g_recording) break;
 
-            winrt::com_ptr<ID3D11Texture2D> texCopy = GetCopyOfSurface(d3dDevice, g_frameSurface, width, height);
+        ComPtr<ID3D11Texture2D> texture;
+        desktopResource.As(&texture);
 
-            winrt::com_ptr<ID3D11Device> d3d11Device;
-            d3dDevice.as(d3d11Device);
+        D3D11_TEXTURE2D_DESC desc;
+        texture->GetDesc(&desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
 
-            winrt::com_ptr<ID3D11DeviceContext> d3d11Context;
-            d3d11Device->GetImmediateContext(d3d11Context.put());
+        ComPtr<ID3D11Texture2D> staging;
+        device->CreateTexture2D(&desc, nullptr, &staging);
+        context->CopyResource(staging.Get(), texture.Get());
 
-            D3D11_MAPPED_SUBRESOURCE mapped;
-            winrt::check_hresult(d3d11Context->Map(texCopy.get(), 0, D3D11_MAP_READ, 0, &mapped));
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
 
-            BYTE* pData = (BYTE*)mapped.pData;
-            int stride = mapped.RowPitch;
-            LONG pitch = width * 4;
-            std::unique_ptr<BYTE[]> flipped(new BYTE[width * height * 4]);
-            for (int y = 0; y < height; ++y)
-                memcpy(flipped.get() + y * pitch,
-                    pData + (height - 1 - y) * stride,
-                    pitch);
+        {
+            // GetDibMutex() の戻り値が recursive_mutex なので、ここでは std::lock_guard で安全
+            std::lock_guard<std::recursive_mutex> lock(GetDibMutex());
 
-            d3d11Context->Unmap(texCopy.get(), 0);
+            BYTE* src = (BYTE*)mapped.pData;
+            BYTE* dst = (BYTE*)g_pDibBits;
 
-            HDC hdcMem = CreateCompatibleDC(NULL);
-            BITMAPINFO bmi = {};
-            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = width;
-            bmi.bmiHeader.biHeight = height;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            void* bits = nullptr;
-            HBITMAP hDib = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-            HGDIOBJ oldBmp = SelectObject(hdcMem, hDib);
-            memcpy(bits, flipped.get(), width * height * 4);
-
-            if (g_captureClicks) {
-                POINT cursorPos;
-                GetCursorPos(&cursorPos);
-                int rippleX = cursorPos.x;
-                int rippleY = cursorPos.y;
-
-                bool leftDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-                bool rightDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-                bool middleDown = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
-
-                if (leftDown && !lastLeftDown.load()) {
-                    ripples.push_back({ {rippleX, rippleY}, now, Ripple::LEFT });
-                }
-                if (rightDown && !lastRightDown.load()) {
-                    ripples.push_back({ {rippleX, rippleY}, now, Ripple::RIGHT });
-                }
-                if (middleDown && !lastMiddleDown.load()) {
-                    ripples.push_back({ {rippleX, rippleY}, now, Ripple::MIDDLE });
-                }
-
-                lastLeftDown.store(leftDown);
-                lastRightDown.store(rightDown);
-                lastMiddleDown.store(middleDown);
-
-                {
-                    Graphics graphics(hdcMem);
-                    graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-                    for (auto it = ripples.begin(); it != ripples.end();)
-                    {
-                        float t = std::chrono::duration<float>(now - it->startTime).count();
-                        if (t > RIPPLE_DURATION) {
-                            it = ripples.erase(it);
-                            continue;
-                        }
-
-                        int radius = static_cast<int>(t / RIPPLE_DURATION * RIPPLE_MAX_RADIUS);
-                        BYTE alpha = static_cast<BYTE>((1.0f - t / RIPPLE_DURATION) * 255);
-
-                        Color color;
-                        switch (it->button) {
-                        case Ripple::LEFT:
-                            color = Color(alpha, 255, 0, 0);
-                            break;
-                        case Ripple::RIGHT:
-                            color = Color(alpha, 0, 0, 255);
-                            break;
-                        case Ripple::MIDDLE:
-                            color = Color(alpha, 0, 255, 0);
-                            break;
-                        }
-
-                        Pen pen(color, 3.5f);
-                        graphics.DrawEllipse(&pen, it->center.x - radius, it->center.y - radius, radius * 2, radius * 2);
-
-                        ++it;
-                    }
-                }
+            // DIBをBottom-Up形式に変更したため、DXGI (Top-Down) からコピーする際に上下反転が必要
+            int rowPitch = width * 4;
+            for (int y = 0; y < height; y++) {
+                // DST: 最下行から順に書き込む (Bottom-Up)
+                // SRC: 最上行から順に読み込む (Top-Down)
+                memcpy(dst + (height - 1 - y) * rowPitch,
+                    src + y * mapped.RowPitch,
+                    rowPitch);
             }
-
-            memcpy(flipped.get(), bits, width * height * 4);
-
-            SelectObject(hdcMem, oldBmp);
-            DeleteObject(hDib);
-            DeleteDC(hdcMem);
-
-            winrt::com_ptr<IMFSinkWriter> writer;
-            DWORD streamIndex = 0;
-            {
-                winrt::com_ptr<IMFMediaType> outType;
-                winrt::com_ptr<IMFMediaType> inType;
-
-                winrt::check_hresult(MFCreateSinkWriterFromURL(L"output.mp4", nullptr, nullptr, writer.put()));
-
-                winrt::check_hresult(MFCreateMediaType(outType.put()));
-                winrt::check_hresult(outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
-                winrt::check_hresult(outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264));
-                winrt::check_hresult(outType->SetUINT32(MF_MT_AVG_BITRATE, 8000000));
-                winrt::check_hresult(outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
-                winrt::check_hresult(MFSetAttributeSize(outType.get(), MF_MT_FRAME_SIZE, width, height));
-                winrt::check_hresult(MFSetAttributeRatio(outType.get(), MF_MT_FRAME_RATE, 30, 1));
-                winrt::check_hresult(MFSetAttributeRatio(outType.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
-                winrt::check_hresult(writer->AddStream(outType.get(), &streamIndex));
-
-                winrt::check_hresult(MFCreateMediaType(inType.put()));
-                winrt::check_hresult(inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
-                winrt::check_hresult(inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32));
-                winrt::check_hresult(MFSetAttributeSize(inType.get(), MF_MT_FRAME_SIZE, width, height));
-                winrt::check_hresult(inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
-                winrt::check_hresult(MFSetAttributeRatio(inType.get(), MF_MT_FRAME_RATE, 30, 1));
-                winrt::check_hresult(MFSetAttributeRatio(inType.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
-                winrt::check_hresult(writer->SetInputMediaType(streamIndex, inType.get(), nullptr));
-
-                winrt::check_hresult(writer->BeginWriting());
-            }
-
-            winrt::com_ptr<IMFSample> videoSample;
-            winrt::com_ptr<IMFMediaBuffer> buffer;
-            winrt::check_hresult(MFCreateMemoryBuffer(width * height * 4, buffer.put()));
-
-            BYTE* dst = nullptr;
-            DWORD maxLen = 0, curLen = 0;
-            winrt::check_hresult(buffer->Lock(&dst, &maxLen, &curLen));
-            memcpy(dst, flipped.get(), width * height * 4);
-            winrt::check_hresult(buffer->Unlock());
-            winrt::check_hresult(buffer->SetCurrentLength(width * height * 4));
-
-            winrt::check_hresult(MFCreateSample(videoSample.put()));
-            winrt::check_hresult(videoSample->AddBuffer(buffer.get()));
-            winrt::check_hresult(videoSample->SetSampleTime(sampleTime));
-
-            UINT64 sampleDuration = fallbackFrameDuration;
-            if (lastSampleTime != 0 && sampleTime > lastSampleTime)
-                sampleDuration = sampleTime - lastSampleTime;
-            winrt::check_hresult(videoSample->SetSampleDuration(sampleDuration));
-
-            winrt::check_hresult(writer->WriteSample(streamIndex, videoSample.get()));
-
-            g_frameSurface = nullptr;
-            lastSampleTime = sampleTime;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        context->Unmap(staging.Get(), 0);
+        duplication->ReleaseFrame(); // フレーム解放
+
+        // GDI描画 (マウスカーソルとクリック効果)
+        HDC hdc = g_hdcMem; // DIB SectionのDC
+        if (g_captureMouse)
+            DrawMouseCursor(hdc);
+        if (g_captureClicks)
+            DrawClickEffects(hdc);
+
+        // Media Foundationへの書き込み
+
+        // 【修正】現在の時刻を計算し、rtStart（サンプルタイム）を実際の経過時間に基づいて更新する
+        LARGE_INTEGER current_time;
+        QueryPerformanceCounter(&current_time);
+
+        LONGLONG actual_ticks = current_time.QuadPart - start_time.QuadPart;
+
+        // rtStart (100ns単位) = (経過チック数 * 10,000,000) / 頻度
+        // Media Foundationのタイムベースは100ナノ秒単位 (1秒 = 10,000,000)
+        rtStart = (actual_ticks * 10000000) / frequency.QuadPart;
+
+
+        ComPtr<IMFSample> pSample;
+        ComPtr<IMFMediaBuffer> pBuffer;
+        DWORD cbBuffer = width * height * 4;
+
+        hr = MFCreateMemoryBuffer(cbBuffer, &pBuffer);
+        if (FAILED(hr)) { result_hr = hr; break; }
+
+        BYTE* pData = nullptr;
+        pBuffer->Lock(&pData, NULL, NULL);
+        {
+            // DIBは既にBottom-Up形式になっているので、MFにそのまま渡せる
+            std::lock_guard<std::recursive_mutex> lock(GetDibMutex());
+            memcpy(pData, g_pDibBits, cbBuffer);
+        }
+        pBuffer->Unlock();
+        pBuffer->SetCurrentLength(cbBuffer);
+
+        MFCreateSample(&pSample);
+        pSample->AddBuffer(pBuffer.Get());
+
+        // 【修正】実際の経過時間を使用
+        pSample->SetSampleTime(rtStart);
+
+        // Sample DurationはターゲットFPS(30fps)に基づいた固定値を使用
+        pSample->SetSampleDuration(rtDuration);
+
+        hr = pWriter->WriteSample(streamIndex, pSample.Get());
+        if (FAILED(hr)) { result_hr = hr; break; }
+
+        // rtStart += rtDuration; // 固定時間増加のロジックは削除
     }
 
-    winrt::check_hresult(writer->Finalize());
-    g_framePool.FrameArrived(g_frameArrivedToken);
-    g_session.Close();
+    // 正常にループを抜けた場合のみFinalize
+    if (SUCCEEDED(result_hr) && pWriter) {
+        hr = pWriter->Finalize();
+        if (FAILED(hr)) { result_hr = hr; }
+    }
+    else if (pWriter) {
+        // エラー発生時は Finalize は呼ばないことが多い
+    }
+
+cleanup:
+    // UI操作とメッセージボックスはUIスレッドへ委譲
+    PostMessage(g_hWnd, WM_RECORDING_FINISHED, (WPARAM)result_hr, 0);
+
+    CoUninitialize(); // スレッドのCOM解放
 }
